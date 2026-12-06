@@ -51,6 +51,17 @@ New techniques are appended at the end.
 | 40 | networking | [Live remote packet capture into local Wireshark](#40-live-remote-packet-capture-into-local-wireshark) |
 | 41 | nginx | [nginx auth_request: one login check in front of any app](#41-nginx-auth_request-one-login-check-in-front-of-any-app) |
 | 42 | debugging | [eBPF one-shot tools (bcc / bpftrace)](#42-ebpf-one-shot-tools-bcc--bpftrace) |
+| 43 | git | [git rerere: reuse recorded conflict resolutions](#43-git-rerere-reuse-recorded-conflict-resolutions) |
+| 44 | docker | [docker context / DOCKER_HOST=ssh://](#44-docker-context--docker_hostssh) |
+| 45 | linux | [systemd timers: a better cron](#45-systemd-timers-a-better-cron) |
+| 46 | ssh | [authorized_keys forced commands + rrsync](#46-authorized_keys-forced-commands--rrsync) |
+| 47 | shell | [jq power moves](#47-jq-power-moves) |
+| 48 | networking | [dig power moves](#48-dig-power-moves) |
+| 49 | nginx | [nginx split_clients: sticky percentage canaries](#49-nginx-split_clients-sticky-percentage-canaries) |
+| 50 | debugging | [perf + flame graphs: where does CPU go?](#50-perf--flame-graphs-where-does-cpu-go) |
+| 51 | git | [Partial clone + sparse-checkout for huge repos](#51-partial-clone--sparse-checkout-for-huge-repos) |
+| 52 | docker | [Ship images without a registry](#52-ship-images-without-a-registry) |
+| 53 | linux | [OOM killer control](#53-oom-killer-control) |
 
 ---
 
@@ -675,4 +686,198 @@ sudo tcpconnect-bpfcc           # outbound TCP connections, by process
 sudo biolatency-bpfcc           # disk I/O latency histogram
 
 sudo bpftrace -e 'tracepoint:syscalls:sys_enter_openat { printf("%s %s\n", comm, str(args->filename)); }'
+```
+
+---
+
+## 43. git rerere: reuse recorded conflict resolutions
+
+"Reuse recorded resolution". Resolve a conflict once; git replays your fix the next time the same conflict appears (repeated rebases, long-lived branches).
+
+```bash
+git config --global rerere.enabled true
+git config --global rerere.autoupdate true   # also stage the reused resolution
+git rerere status        # files rerere is tracking right now
+git rerere diff          # what it would apply
+git rerere forget path/to/file   # drop a bad recorded resolution
+```
+
+---
+
+## 44. docker context / DOCKER_HOST=ssh://
+
+Drive a remote Docker host from your laptop over SSH. No exposed TCP port, no TLS certificates.
+
+```bash
+DOCKER_HOST=ssh://user@vps docker ps                 # one-off
+
+docker context create vps --docker "host=ssh://user@vps"
+docker context use vps                               # every docker / compose command now hits the VPS
+docker --context vps compose up -d
+docker context use default
+```
+
+> Combine with SSH multiplexing (#4) so each command doesn't pay the SSH handshake.
+
+---
+
+## 45. systemd timers: a better cron
+
+Logged runs, catch-up after downtime, randomized start, resource limits.
+
+```bash
+sudo systemd-run --on-calendar='*-*-* 03:00' /usr/local/bin/backup.sh   # ad-hoc timer, no files
+systemctl list-timers --all                                            # next/last run of every timer
+systemd-analyze calendar 'Mon..Fri 09:00'                              # check a schedule expression
+```
+
+```ini
+# /etc/systemd/system/backup.timer   (pairs with backup.service)
+[Timer]
+OnCalendar=daily
+Persistent=true            # run on boot if a run was missed while powered off
+RandomizedDelaySec=15m
+
+[Install]
+WantedBy=timers.target
+```
+
+```bash
+sudo systemctl enable --now backup.timer
+journalctl -u backup.service         # output of every run
+```
+
+---
+
+## 46. authorized_keys forced commands + rrsync
+
+Lock an automation key down to exactly one job.
+
+```text
+# ~/.ssh/authorized_keys
+command="/usr/local/bin/do-backup",restrict,from="203.0.113.0/24" ssh-ed25519 AAAA... backup-bot
+command="rrsync -ro /srv/backups",restrict ssh-ed25519 AAAA... pull-only
+```
+
+- `command=` runs that, whatever the client asked for (original request is in `$SSH_ORIGINAL_COMMAND`)
+- `restrict` disables port/agent/X11 forwarding and PTY
+- `from=` limits source IPs
+- `rrsync` (ships with rsync) confines rsync to one directory; `-ro` read-only, `-wo` write-only
+
+---
+
+## 47. jq power moves
+
+```bash
+jq '.items[] | select(.status == "failed") | .name' data.json
+jq -r '.users[] | [.id, .name, .email] | @tsv' users.json        # tab-separated, pipe into column -t
+jq 'group_by(.region) | map({region: .[0].region, count: length})' hosts.json
+jq --arg h "$HOST" '.[] | select(.host == $h)' hosts.json        # pass shell vars safely
+jq '.version = "2.0"' package.json | sponge package.json         # in-place edit (sponge: moreutils)
+```
+
+---
+
+## 48. dig power moves
+
+```bash
+dig +short example.com A
+dig +trace example.com                    # walk root -> TLD -> authoritative
+dig NS example.com +short                 # who is authoritative?
+dig @ns1.provider.com example.com A       # ask the authoritative server directly (bypasses caches)
+dig example.com A +noall +answer          # just the answer, with remaining TTL
+dig -x 203.0.113.10 +short                # reverse lookup
+```
+
+> DNS migration: lower TTL days ahead, check old and new authoritative servers with `@`, then watch the TTL count down on public resolvers (`dig @1.1.1.1`, `dig @8.8.8.8`).
+
+---
+
+## 49. nginx split_clients: sticky percentage canaries
+
+```nginx
+split_clients "${remote_addr}${http_user_agent}" $variant {
+    10%  canary;
+    *    stable;
+}
+
+map $cookie_canary $backend {
+    "1"     canary;          # force canary with cookie canary=1
+    default $variant;
+}
+
+upstream stable { server 10.0.0.10:8080; }
+upstream canary { server 10.0.0.20:8080; }
+
+server {
+    location / { proxy_pass http://$backend; }
+}
+```
+
+Same client always lands on the same side (hash of the key), and you bump 10% -> 50% -> 100% with a reload.
+
+---
+
+## 50. perf + flame graphs: where does CPU go?
+
+```bash
+sudo perf top                               # live hottest functions system-wide
+sudo perf top -p <PID>
+sudo perf record -F 99 -g -p <PID> -- sleep 30
+sudo perf report
+
+# flame graph (git clone https://github.com/brendangregg/FlameGraph)
+sudo perf script | ./FlameGraph/stackcollapse-perf.pl | ./FlameGraph/flamegraph.pl > cpu.svg
+```
+
+> Ubuntu: `sudo apt install linux-tools-$(uname -r) linux-tools-generic`. Wide boxes in the SVG = where time goes.
+
+---
+
+## 51. Partial clone + sparse-checkout for huge repos
+
+```bash
+git clone --filter=blob:none https://github.com/org/monorepo.git   # history now, file contents on demand
+git clone --filter=blob:none --sparse https://github.com/org/monorepo.git
+cd monorepo
+git sparse-checkout set services/api libs/common                  # only these dirs in the working tree
+git sparse-checkout add docs
+git sparse-checkout list
+git sparse-checkout disable                                        # back to full tree
+```
+
+> `--filter=tree:0` is even lighter, for CI checkouts you won't browse history in.
+
+---
+
+## 52. Ship images without a registry
+
+```bash
+docker save myapp:1.4 | ssh user@server docker load
+docker save myapp:1.4 | zstd -T0 | pv | ssh user@server 'zstd -d | docker load'   # compressed + progress
+docker save -o myapp.tar myapp:1.4                                                # file for air-gapped hosts
+```
+
+---
+
+## 53. OOM killer control
+
+Choose who dies first when memory runs out. Score -1000 = never kill, +1000 = kill first.
+
+```bash
+cat /proc/<PID>/oom_score                              # current badness score
+echo -1000 | sudo tee /proc/<PID>/oom_score_adj        # protect (e.g. sshd, database)
+choom -p <PID>                                         # show
+sudo choom -p <PID> -n 500                             # make it a preferred victim
+choom -n 1000 -- ./batch-job.sh                        # start a sacrificial job
+```
+
+```ini
+# systemd unit, persistent
+[Service]
+OOMScoreAdjust=-900
+```
+
+```bash
+journalctl -k | grep -i 'killed process'    # who the OOM killer actually took
 ```
