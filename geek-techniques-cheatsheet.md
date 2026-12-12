@@ -62,6 +62,12 @@ New techniques are appended at the end.
 | 51 | git | [Partial clone + sparse-checkout for huge repos](#51-partial-clone--sparse-checkout-for-huge-repos) |
 | 52 | docker | [Ship images without a registry](#52-ship-images-without-a-registry) |
 | 53 | linux | [OOM killer control](#53-oom-killer-control) |
+| 54 | shell | [Keep a running job alive after logout (disown, reptyr)](#54-keep-a-running-job-alive-after-logout-disown-reptyr) |
+| 55 | networking | [Measure throughput and test ports (iperf3, nc)](#55-measure-throughput-and-test-ports-iperf3-nc) |
+| 56 | nginx | [Drop scanners and unknown hosts in nginx (return 444)](#56-drop-scanners-and-unknown-hosts-in-nginx-return-444) |
+| 57 | git | [Per-folder git identity with includeIf](#57-per-folder-git-identity-with-includeif) |
+| 58 | docker | [Debug shell-less containers with a sidecar](#58-debug-shell-less-containers-with-a-sidecar) |
+| 59 | ssh | [Mount a remote folder over SSH (sshfs)](#59-mount-a-remote-folder-over-ssh-sshfs) |
 
 ---
 
@@ -881,3 +887,149 @@ OOMScoreAdjust=-900
 ```bash
 journalctl -k | grep -i 'killed process'    # who the OOM killer actually took
 ```
+
+---
+
+## 54. Keep a running job alive after logout (disown, reptyr)
+
+Forgot to start tmux before a long job? Detach it without restarting.
+
+```bash
+# job running in the foreground: press Ctrl-Z, then
+bg                 # resume in background
+disown -h %1       # won't get SIGHUP when you log out
+exit
+
+# or pull it into tmux to keep watching
+tmux new -s rescue
+reptyr $(pgrep -f 'rsync -a')
+```
+
+```bash
+nohup ./long.sh > long.log 2>&1 &     # start one that survives logout
+setsid ./long.sh                      # fully detached from the terminal
+tmux new -A -s work                   # better habit: attach-or-create
+```
+
+> reptyr says "ptrace: Operation not permitted"? `sudo sysctl kernel.yama.ptrace_scope=0` (temporarily).
+
+---
+
+## 55. Measure throughput and test ports (iperf3, nc)
+
+```bash
+iperf3 -s                         # on server B
+iperf3 -c serverB -t 10           # upload from A
+iperf3 -c serverB -t 10 -R        # download (reverse)
+iperf3 -c serverB -P 4            # 4 parallel streams
+iperf3 -c serverB -u -b 100M      # UDP: loss + jitter
+
+nc -zv db.internal 5432           # is the port open?
+nc -l 8443                        # server: listen (test a firewall rule before the service exists)
+nc -v server 8443                 # client: connect and type
+timeout 3 bash -c '</dev/tcp/db.internal/5432' && echo open   # no nc installed
+```
+
+> "Refused" = host reached, nothing listening. Timeout = usually a firewall silently dropping.
+
+---
+
+## 56. Drop scanners and unknown hosts in nginx (return 444)
+
+Requests whose Host matches no `server_name` go to the default server (your first vhost if none is set). Make the default a black hole.
+
+```nginx
+server {
+    listen 80 default_server;
+    listen 443 ssl default_server;
+    server_name _;
+    ssl_reject_handshake on;    # no certificate leaked for unknown names (nginx 1.19.4+)
+    return 444;                 # close connection, no response
+}
+```
+
+```bash
+curl -v http://YOUR_IP/                      # -> Empty reply from server
+openssl s_client -connect YOUR_IP:443        # -> handshake fails, no cert shown
+nginx -T | grep default_server               # exactly one per port
+```
+
+> Optional: `access_log /var/log/nginx/junk.log;` inside the catch-all to watch what scanners try.
+
+---
+
+## 57. Per-folder git identity with includeIf
+
+```ini
+# ~/.gitconfig
+[user]
+    name = Nerunja
+    email = me@personal.example
+[includeIf "gitdir:~/work/"]
+    path = ~/.gitconfig-work
+
+# ~/.gitconfig-work
+[user]
+    email = nerunja@company.example
+[core]
+    sshCommand = ssh -i ~/.ssh/id_ed25519_work -o IdentitiesOnly=yes
+```
+
+```bash
+cd ~/work/some-repo && git config user.email        # -> work address
+git config --show-origin --get user.email           # which file it came from
+```
+
+> Trailing `/` matters. `includeIf "hasconfig:remote.*.url:git@github.com:my-company/**"` switches by remote URL (git 2.36+). Signing keys (`user.signingkey`, `commit.gpgsign`) can go in the work file too.
+
+---
+
+## 58. Debug shell-less containers with a sidecar
+
+Distroless/scratch images have no `sh`, `ps` or `curl`. Start a throwaway toolbox that shares the target's process and network namespaces.
+
+```bash
+docker run --rm -it \
+  --pid=container:myapp \
+  --network=container:myapp \
+  nicolaka/netshoot
+
+# inside the toolbox:
+ps aux                         # myapp's processes
+ss -tlnp                       # what myapp listens on
+curl -s localhost:8080/health  # localhost = myapp's localhost
+ls /proc/1/root/app/           # myapp's filesystem via /proc
+```
+
+**Which container is which:**
+- `myapp` is the real container being debugged. It's already running and stays untouched.
+- `nicolaka/netshoot` is the temporary toolbox (sidecar), started by `docker run --rm` and deleted on exit.
+- `--pid=container:myapp` joins myapp's process namespace, so `ps aux` shows myapp's processes.
+- `--network=container:myapp` joins myapp's network namespace, so `localhost` and `ss -tlnp` show myapp's ports.
+- The toolbox does *not* share myapp's filesystem. You reach it through `/proc/1/root/...`, which works only because of the shared PID namespace.
+- `myapp` must already be running: `container:myapp` only looks up that live container's namespaces. The command creates just the toolbox and joins it to them. It never starts, restarts or changes `myapp`, and fails if `myapp` isn't running. On exit, `--rm` deletes the toolbox and `myapp` carries on.
+
+```bash
+docker debug myapp                                                    # newer Docker CLIs, one command
+kubectl debug -it pod/myapp --image=nicolaka/netshoot --target=app   # Kubernetes equivalent
+```
+
+---
+
+## 59. Mount a remote folder over SSH (sshfs)
+
+```bash
+sudo apt install sshfs
+mkdir -p ~/mnt/web1
+sshfs web1:/etc/nginx ~/mnt/web1 -o reconnect,ServerAliveInterval=15
+code ~/mnt/web1                    # edit with local tools, saves go to the server
+diff -r ~/mnt/web1 ~/mnt/web2      # compare two servers
+fusermount -u ~/mnt/web1           # unmount (macOS: umount)
+```
+
+```fstab
+# /etc/fstab, mount on first access
+web1:/srv  /mnt/web1  fuse.sshfs  noauto,x-systemd.automount,_netdev,reconnect,IdentityFile=/home/me/.ssh/id_ed25519  0 0
+```
+
+> Honors `~/.ssh/config` (ProxyJump, ControlMaster). Fine for interactive work; use rsync for bulk copies.
