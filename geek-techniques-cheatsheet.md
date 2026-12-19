@@ -68,6 +68,13 @@ New techniques are appended at the end.
 | 57 | git | [Per-folder git identity with includeIf](#57-per-folder-git-identity-with-includeif) |
 | 58 | docker | [Debug shell-less containers with a sidecar](#58-debug-shell-less-containers-with-a-sidecar) |
 | 59 | ssh | [Mount a remote folder over SSH (sshfs)](#59-mount-a-remote-folder-over-ssh-sshfs) |
+| 60 | linux | [Find what holds a disk or port (fuser)](#60-find-what-holds-a-disk-or-port-fuser) |
+| 61 | debugging | [Request timing breakdown with curl -w](#61-request-timing-breakdown-with-curl--w) |
+| 62 | git | [git stash beyond the basics](#62-git-stash-beyond-the-basics) |
+| 63 | nginx | [Bulk redirects with a map file](#63-bulk-redirects-with-a-map-file) |
+| 64 | docker | [Reclaim Docker disk safely](#64-reclaim-docker-disk-safely) |
+| 65 | shell | [Set operations on lists (comm)](#65-set-operations-on-lists-comm) |
+| 66 | ssh | [Taming known_hosts](#66-taming-known_hosts) |
 
 ---
 
@@ -1033,3 +1040,157 @@ web1:/srv  /mnt/web1  fuse.sshfs  noauto,x-systemd.automount,_netdev,reconnect,I
 ```
 
 > Honors `~/.ssh/config` (ProxyJump, ControlMaster). Fine for interactive work; use rsync for bulk copies.
+
+---
+
+## 60. Find what holds a disk or port (fuser)
+
+Fixes `umount: target is busy` and `bind: Address already in use`.
+
+```bash
+sudo fuser -vm /mnt/backup        # who uses this mount (c = cwd, F = open file)
+sudo fuser -v 8080/tcp            # who holds port 8080
+sudo fuser -k 8080/tcp            # kill them (SIGKILL)
+sudo fuser -k -TERM 8080/tcp      # gentler
+sudo fuser -ki 8080/tcp           # ask before each kill
+sudo umount -l /mnt/backup        # lazy unmount (dead NFS/sshfs)
+```
+
+> Usual culprit: your own shell is `cd`'d inside the mount. Alternatives: `lsof +f -- /mnt/backup`, `ss -tlnp 'sport = :8080'`.
+
+---
+
+## 61. Request timing breakdown with curl -w
+
+```bash
+curl -o /dev/null -s -w \
+'dns:     %{time_namelookup}s
+connect: %{time_connect}s
+tls:     %{time_appconnect}s
+ttfb:    %{time_starttransfer}s
+total:   %{time_total}s
+code:    %{http_code}  size: %{size_download}B\n' https://example.com/
+```
+
+Values are cumulative: subtract the previous one for each phase (`ttfb - tls` = server think time).
+
+```bash
+curl -w @~/.curl-timing -o /dev/null -s URL                                     # format saved in a file
+for i in {1..20}; do curl -o /dev/null -s -w '%{time_starttransfer}\n' URL; done | sort -n | tail -3
+```
+
+> Combine with `--resolve` to time each backend. `%{remote_ip}` / `%{http_version}` show who answered and how.
+
+---
+
+## 62. git stash beyond the basics
+
+```bash
+git stash push -m "debug logging" -- app/config.py   # one file, labelled
+git stash push -p                                     # hunk by hunk
+git stash push -u -m "with new files"                 # include untracked
+git stash list
+git stash show -p stash@{1}                           # full diff
+git stash apply stash@{1}                             # apply, keep in list
+git stash drop stash@{1}
+git stash branch fix-retry stash@{0}                  # branch from where you stashed, always applies cleanly
+git pull --autostash                                  # stash + restore around a pull/rebase
+```
+
+> Lost a dropped stash? `git fsck --unreachable | grep commit`, then `git stash apply <sha>`.
+
+---
+
+## 63. Bulk redirects with a map file
+
+```nginx
+# http {}
+map $uri $redirect_to {
+    include /etc/nginx/redirects.map;
+    default "";
+}
+
+# server {}
+if ($redirect_to) { return 301 $redirect_to; }
+```
+
+```
+# /etc/nginx/redirects.map
+/old-blog/hello-world     /blog/hello-world;
+/products.php             /shop/;
+/docs/v1/install          https://docs.example.com/install;
+~^/team/(?<name>[a-z]+)$  /about/people/$name;
+```
+
+```bash
+nginx -t && nginx -s reload
+curl -sI https://site/products.php | grep -i location
+```
+
+> Use `$request_uri` to match query strings. Huge maps may need `map_hash_bucket_size 128;`. Test with 302, switch to 301 when sure.
+
+---
+
+## 64. Reclaim Docker disk safely
+
+```bash
+docker system df                                  # RECLAIMABLE column
+docker system df -v                               # per image / container / volume
+docker image prune -a --filter "until=168h"       # unused images older than 7 days
+docker builder prune --filter "until=72h"         # old build cache
+docker container prune --filter "label!=keep"
+sudo du -sh /var/lib/docker/containers/*/*-json.log | sort -h | tail -3   # biggest logs
+```
+
+```json
+// /etc/docker/daemon.json, then: sudo systemctl restart docker
+{ "log-driver": "json-file", "log-opts": { "max-size": "50m", "max-file": "3" } }
+```
+
+> Log limits apply to newly created containers (`docker compose up -d --force-recreate`). `docker volume prune` deletes data: check `docker volume ls -f dangling=true` first.
+
+---
+
+## 65. Set operations on lists (comm)
+
+Inputs must be sorted. Flags hide columns: `-1` only-in-A, `-2` only-in-B, `-3` in-both.
+
+```bash
+comm -23 <(sort -u inventory.txt) <(sort -u monitored.txt)   # in A, not in B
+comm -13 <(sort -u inventory.txt) <(sort -u monitored.txt)   # in B, not in A
+comm -12 <(sort -u a.txt) <(sort -u b.txt)                   # in both
+
+# packages on prod but not on staging
+comm -23 <(ssh prod "dpkg-query -W -f='\${Package}\n'" | sort) \
+         <(ssh staging "dpkg-query -W -f='\${Package}\n'" | sort)
+
+grep -Fxvf b.txt a.txt          # unsorted: lines of a not in b
+sort -u a.txt b.txt             # union
+```
+
+---
+
+## 66. Taming known_hosts
+
+Fix "REMOTE HOST IDENTIFICATION HAS CHANGED" without disabling host-key checking.
+
+```bash
+ssh-keygen -R web1.example.com        # drop the stale key (handles hashed entries)
+ssh-keygen -R 203.0.113.10            # and the IP
+ssh-keygen -F web1.example.com        # is a key stored?
+ssh-keygen -lf <(ssh-keyscan -t ed25519 web1.example.com 2>/dev/null)   # fingerprint to verify
+ssh-keyscan -t ed25519 web1 web2 web3 >> ~/.ssh/known_hosts             # pre-trust a fleet (CI)
+```
+
+```
+# ~/.ssh/config
+Host *
+    StrictHostKeyChecking accept-new   # auto-trust new hosts, still block changed keys
+    UpdateHostKeys yes
+
+Host 10.99.*                           # throwaway test VMs only
+    UserKnownHostsFile /dev/null
+    StrictHostKeyChecking no
+```
+
+> Verify a changed key against the console / `ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub` on the server before accepting it.
