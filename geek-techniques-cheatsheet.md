@@ -75,6 +75,13 @@ New techniques are appended at the end.
 | 64 | docker | [Reclaim Docker disk safely](#64-reclaim-docker-disk-safely) |
 | 65 | shell | [Set operations on lists (comm)](#65-set-operations-on-lists-comm) |
 | 66 | ssh | [Taming known_hosts](#66-taming-known_hosts) |
+| 67 | networking | [Ask the kernel which route a packet takes](#67-ask-the-kernel-which-route-a-packet-takes) |
+| 68 | linux | [systemd drop-in overrides](#68-systemd-drop-in-overrides) |
+| 69 | debugging | [Inspect crashes after the fact (coredumpctl)](#69-inspect-crashes-after-the-fact-coredumpctl) |
+| 70 | git | [A whole repo in one file (git bundle)](#70-a-whole-repo-in-one-file-git-bundle) |
+| 71 | shell | [Prevent overlapping runs (flock)](#71-prevent-overlapping-runs-flock) |
+| 72 | nginx | [App authorizes, nginx sends the file (X-Accel-Redirect)](#72-app-authorizes-nginx-sends-the-file-x-accel-redirect) |
+| 73 | docker | [Files out of a Docker build (--output)](#73-files-out-of-a-docker-build---output) |
 
 ---
 
@@ -1194,3 +1201,168 @@ Host 10.99.*                           # throwaway test VMs only
 ```
 
 > Verify a changed key against the console / `ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub` on the server before accepting it.
+
+---
+
+## 67. Ask the kernel which route a packet takes
+
+```bash
+ip route get 8.8.8.8                          # interface, gateway and source IP actually used
+ip route get 10.20.0.5 from 192.168.1.42      # what if the source were this IP?
+
+ip -br addr           # one line per interface: name, state, IPs
+ip -br link           # state and MAC
+ip neigh              # ARP table (FAILED = nothing replied)
+ip -s link show eth0  # error and drop counters
+ip rule               # policy routing rules
+```
+
+> VPN "should" carry traffic but doesn't? Compare `ip route get <target>` before and after connecting. Gateway FAILED in `ip neigh` means a layer 2 problem (cable, VLAN, switch), not DNS or firewall. `ip -j ... | jq` for scripts.
+
+---
+
+## 68. systemd drop-in overrides
+
+Change a service without touching the package's unit file; survives upgrades.
+
+```bash
+sudo systemctl edit nginx                # opens a drop-in; write only your changes
+sudo systemctl restart nginx
+systemctl cat nginx                      # original unit + drop-ins, with file paths
+systemctl show nginx -p LimitNOFILE      # value in effect
+systemd-delta                            # every override on the system
+sudo systemctl revert nginx              # back to the package default
+```
+
+```ini
+[Service]
+LimitNOFILE=65535
+Restart=on-failure
+RestartSec=5
+Environment=TZ=Asia/Kolkata
+```
+
+> To replace a list setting like `ExecStart=`, clear it with an empty `ExecStart=` line first, then add the new one.
+
+---
+
+## 69. Inspect crashes after the fact (coredumpctl)
+
+```bash
+sudo apt install systemd-coredump     # on Ubuntu this replaces apport
+
+sleep 100 & kill -SEGV $!             # harmless test crash
+coredumpctl list --since "2 days ago"
+coredumpctl info sleep                # details and stack trace of the latest crash
+sudo coredumpctl debug nginx          # open the latest crash in gdb
+coredumpctl dump <PID> -o crash.core  # keep a copy; old dumps are auto-deleted
+```
+
+In gdb: `bt full` (stack with locals), `thread apply all bt` (every thread).
+
+> `??` instead of function names: `export DEBUGINFOD_URLS="https://debuginfod.ubuntu.com"` before gdb. Core dumps contain process memory, possibly passwords and keys: treat them as secrets.
+
+---
+
+## 70. A whole repo in one file (git bundle)
+
+```bash
+# machine A: pack everything
+git bundle create project.bundle --all
+git tag -f last-bundle main                    # remember what was sent
+
+# machine B: clone from the file
+git clone -b main project.bundle project
+
+# later, on A: only the new commits
+git bundle create update.bundle last-bundle..main
+git tag -f last-bundle main
+
+# on B, inside the repo
+git bundle verify ../update.bundle
+git pull ../update.bundle main
+
+git bundle list-heads update.bundle                    # what's inside
+git bundle create backup-$(date +%F).bundle --all      # one-file backup
+```
+
+> Committed history only: no uncommitted changes, hooks or local config. Bundles are read-only; to send work back, bundle on B and pull on A. After cloning, `git remote set-url origin <url>`.
+
+---
+
+## 71. Prevent overlapping runs (flock)
+
+```bash
+# cron: skip this run if the previous one is still going
+*/5 * * * * flock -n /tmp/sync.lock /usr/local/bin/sync.sh
+
+flock /tmp/deploy.lock ./deploy.sh          # wait for your turn
+flock -w 30 /tmp/deploy.lock ./deploy.sh    # wait at most 30 seconds
+lslocks                                     # who holds which lock
+```
+
+Self-protecting script:
+
+```bash
+#!/usr/bin/env bash
+exec 9>/tmp/myscript.lock
+flock -n 9 || { echo "already running" >&2; exit 1; }
+# ... rest of the script runs with the lock held
+```
+
+> The kernel releases the lock when the process ends, even after `kill -9`. Don't delete the lock file. Start background children with `9>&-` so they don't keep the lock. `-E 0` makes a skipped run exit 0. For root scripts, use `/run/lock`.
+
+---
+
+## 72. App authorizes, nginx sends the file (X-Accel-Redirect)
+
+```nginx
+location /download/ {
+    proxy_pass http://127.0.0.1:8000;      # app decides who may download
+}
+
+location /protected/ {
+    internal;                              # direct requests get 404
+    alias /srv/private-files/;             # keep the trailing slash
+}
+```
+
+```python
+@app.get("/download/<int:file_id>")
+def download(file_id):
+    f = get_file_or_403(file_id, current_user)      # your permission check
+    resp = Response()
+    resp.headers["X-Accel-Redirect"] = f"/protected/{f.stored_name}"
+    resp.headers["Content-Disposition"] = 'attachment; filename="report.pdf"'
+    resp.headers["Content-Type"] = "application/pdf"
+    return resp
+```
+
+> The header holds the nginx path, not the disk path. Take the filename from your database, never from the URL, and URL-encode it. Range requests work automatically. `X-Accel-Limit-Rate: 1048576` caps one download at about 1 MB/s.
+
+---
+
+## 73. Files out of a Docker build (--output)
+
+Use Docker as a throwaway build machine: get files, not an image.
+
+```dockerfile
+FROM gcc:14 AS build
+WORKDIR /src
+COPY . .
+RUN mkdir /out && gcc -static -O2 -o /out/hello hello.c
+
+# an empty stage that holds only the result
+FROM scratch AS artifact
+COPY --from=build /out/ /
+```
+
+```bash
+docker build --target artifact --output dist .
+docker build --target artifact -o - . > result.tar      # tar stream
+
+# grab a file from any published image without running it
+printf 'FROM scratch\nCOPY --from=nginx:alpine /etc/nginx/nginx.conf /\n' | docker build -o ./out -
+```
+
+> Without the `scratch` stage you'd export the build image's whole filesystem. Needs BuildKit (default since Docker 23). `--platform linux/arm64` builds for ARM (needs QEMU or a cross-compiler).
